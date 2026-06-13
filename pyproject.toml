@@ -4,4 +4,15 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "atlas-data",
+    "neo4j>=6.2.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "atlas-data",
+]
+
+[tool.uv.sources]
+atlas-data = { workspace = true }
