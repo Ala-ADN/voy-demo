@@ -95,10 +95,8 @@ class AtlasNativeIngestor(GenericStructuredIngestor):
                 "name": attack_reference.id,
                 "source": "ATT&CK",
                 "url": str(attack_reference.url),
-                "description": "",
+                "description": attack_reference.id,
                 "resolved": False,
-                "aux_title": None,
-                "aux_description": None,
                 "aux_source_url": None,
             }
 
@@ -107,27 +105,27 @@ class AtlasNativeIngestor(GenericStructuredIngestor):
             if attack_reference.id in raw_data.tactics:
                 t = raw_data.tactics[attack_reference.id]
                 external_ref_node["resolved"] = True
-                external_ref_node["aux_title"] = t.name
-                external_ref_node["aux_description"] = t.description or ""
+                external_ref_node["description"] = t.description or t.name
+                external_ref_node["name"] = t.name
                 external_ref_node["aux_source_url"] = str(getattr(t, "url", "")) or external_ref_node["url"]
             elif attack_reference.id in raw_data.techniques:
                 tx = raw_data.techniques[attack_reference.id]
                 external_ref_node["resolved"] = True
-                external_ref_node["aux_title"] = tx.name
-                external_ref_node["aux_description"] = tx.description or ""
+                external_ref_node["description"] = tx.description or tx.name
+                external_ref_node["name"] = tx.name
                 external_ref_node["aux_source_url"] = str(getattr(tx, "url", "")) or external_ref_node["url"]
             elif attack_reference.id in raw_data.mitigations:
                 m = raw_data.mitigations[attack_reference.id]
                 external_ref_node["resolved"] = True
-                external_ref_node["aux_title"] = m.name
-                external_ref_node["aux_description"] = m.description or ""
+                external_ref_node["description"] = m.description or m.name
+                external_ref_node["name"] = m.name
                 external_ref_node["aux_source_url"] = str(getattr(m, "url", "")) or external_ref_node["url"]
             else:
                 lookup = attack_lookup.get(attack_reference.id)
                 if lookup:
                     external_ref_node["resolved"] = True
-                    external_ref_node["aux_title"] = lookup.get("title")
-                    external_ref_node["aux_description"] = lookup.get("description") or ""
+                    external_ref_node["description"] = lookup.get("description") or attack_reference.id
+                    external_ref_node["name"] = lookup.get("title") or attack_reference.id
                     external_ref_node["aux_source_url"] = lookup.get("url") or external_ref_node["url"]
             self._upsert_node(nodes_by_key, external_ref_node)
             edges.append({
@@ -149,8 +147,6 @@ class AtlasNativeIngestor(GenericStructuredIngestor):
                 "label": label,
                 "name": obj.name,
                 "description": obj.description or "",
-                "aux_title": obj.name,
-                "aux_description": obj.description or "",
                 "shortname": _slug(obj.name),
             }
             self._upsert_node(nodes_by_key, node)
