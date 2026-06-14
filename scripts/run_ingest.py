@@ -1,4 +1,6 @@
+import argparse
 import os
+import logging
 import subprocess
 from datetime import datetime, timezone
 from neo4j import GraphDatabase
@@ -17,7 +19,26 @@ def get_git_commit(path: str) -> str:
         return "unknown_commit"
 
 def main():
-    atlas_yaml_path = "atlas-data/dist/ATLAS-latest.yaml"
+    parser = argparse.ArgumentParser(description="Run ATLAS ingestion into Neo4j.")
+    parser.add_argument(
+        "--atlas-yaml-path",
+        default="atlas-data/dist/ATLAS-latest.yaml",
+        help="Path to the ATLAS YAML export.",
+    )
+    parser.add_argument(
+        "--include-attack",
+        action="store_true",
+        help="Include ATT&CK ExternalRef nodes and REFERENCES edges in the graph.",
+    )
+    parser.add_argument(
+        "--include-case-studies",
+        action="store_true",
+        help="Include ATLAS case study nodes and their relationships in the graph.",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    atlas_yaml_path = args.atlas_yaml_path
     
     if not os.path.exists(atlas_yaml_path):
         raise FileNotFoundError(f"Cannot find {atlas_yaml_path}. Is the submodule updated?")
@@ -37,7 +58,11 @@ def main():
         # Optional: fail fast if the DB is down
         driver.verify_connectivity() 
         
-        ingestor = AtlasNativeIngestor(driver)
+        ingestor = AtlasNativeIngestor(
+            driver,
+            include_attack=args.include_attack,
+            include_case_studies=args.include_case_studies,
+        )
         
         print(f"📄 Loading and validating ATLAS YAML from {atlas_yaml_path}...")
         atlas_export = ingestor.load_source(atlas_yaml_path)

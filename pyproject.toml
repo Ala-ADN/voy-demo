@@ -6,7 +6,10 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "atlas-data",
+    "google-adk>=1.28,<2.0",
+    "google-genai",
     "neo4j>=6.2.0",
+    "pyyaml>=6.0.2",
 ]
 
 [tool.uv.workspace]
