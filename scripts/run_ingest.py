@@ -1,162 +1,145 @@
+"""Publish a validated graph snapshot. Cloud calls require explicit flags."""
+
 import argparse
-import os
-import logging
-import subprocess
-from datetime import datetime, timezone
-from neo4j import GraphDatabase
+import json
 import sys
 from pathlib import Path
 
-project_root = str(Path(__file__).parent.parent)
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.config import ROOT, connect
+from src.graph.store import publish, report, rollback
 from src.ingest.structured.mitre_atlas import AtlasNativeIngestor
 from src.ingest.unstructured.owasp_llm import OWASPLLMIngestor
 
-def get_git_commit(path: str) -> str:
-    try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path).decode().strip()
-    except Exception:
-        return "unknown_commit"
+MAPPINGS = (
+    ROOT
+    / "www-project-top-10-for-large-language-model-applications/initiatives/data_gathering/mappings"
+)
 
-def main():
-    parser = argparse.ArgumentParser(description="Run ATLAS + OWASP ingestion into Neo4j.")
+
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--atlas-yaml-path",
-        default="atlas-data/dist/ATLAS-latest.yaml",
-        help="Path to the ATLAS YAML export.",
+        type=Path,
+        default=ROOT / "atlas-data/dist/ATLAS-latest.yaml",
     )
+    parser.add_argument(
+        "--owasp-atlas-mapping", type=Path, default=MAPPINGS / "MITREATLAS.md"
+    )
+    parser.add_argument(
+        "--owasp-attack-mapping", type=Path, default=MAPPINGS / "MITREATT&CK.md"
+    )
+    parser.add_argument("--edition", default="legacy")
+    parser.add_argument("--include-case-studies", action="store_true")
     parser.add_argument(
         "--include-attack",
         action="store_true",
-        help="Include ATT&CK ExternalRef nodes and REFERENCES edges in the graph.",
+        help="Download STIX if no local input is supplied",
     )
+    parser.add_argument("--attack-stix", type=Path)
+    parser.add_argument("--skip-atlas", action="store_true")
+    parser.add_argument("--skip-owasp", action="store_true")
+    parser.add_argument("--llm", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument(
-        "--include-case-studies",
-        action="store_true",
-        help="Include ATLAS case study nodes and their relationships in the graph.",
+        "--embeddings", action=argparse.BooleanOptionalAction, default=False
     )
-    parser.add_argument(
-        "--skip-atlas",
-        action="store_true",
-        help="Skip ATLAS ingestion (useful when re-running OWASP only).",
-    )
-    parser.add_argument(
-        "--skip-owasp",
-        action="store_true",
-        help="Skip OWASP ingestion.",
-    )
-    parser.add_argument(
-        "--owasp-atlas-mapping",
-        default="www-project-top-10-for-large-language-model-applications/initiatives/data_gathering/mappings/MITREATLAS.md",
-        help="Path to the OWASP→ATLAS mapping markdown.",
-    )
-    parser.add_argument(
-        "--owasp-attack-mapping",
-        default="www-project-top-10-for-large-language-model-applications/initiatives/data_gathering/mappings/MITREATT&CK.md",
-        help="Path to the OWASP→ATT&CK mapping markdown.",
-    )
-    parser.add_argument(
-        "--no-embeddings",
-        action="store_true",
-        help="Disable embedding-based resolution (useful if embeddings haven't been generated yet).",
-    )
-    parser.add_argument(
-        "--no-llm",
-        action="store_true",
-        help="Disable LLM-based resolution and control tagging (deterministic only).",
-    )
-    args = parser.parse_args()
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--rollback", action="store_true")
+    action.add_argument("--report", action="store_true")
+    return parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-    AUTH = (os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "your_password"))
+def build(args, stages=None):
+    if stages is None:
+        stages = {}
+    if args.skip_atlas and args.skip_owasp:
+        raise ValueError("Select at least one input")
+    if args.skip_atlas and (
+        args.include_attack or args.attack_stix or args.include_case_studies
+    ):
+        raise ValueError("Cannot enrich a skipped ATLAS input")
+    if args.llm and args.skip_owasp:
+        raise ValueError("Control classification requires OWASP")
+    if not args.edition.strip():
+        raise ValueError("Missing OWASP edition")
+    inputs = {"atlas": args.owasp_atlas_mapping, "attack": args.owasp_attack_mapping}
+    paths = [] if args.skip_owasp else list(inputs.values())
+    if not args.skip_atlas:
+        paths.append(args.atlas_yaml_path)
+        if args.attack_stix:
+            paths.append(args.attack_stix)
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Required input missing: {path}")
+    stages["inputs"] = "completed"
+    parts = {}
+    if not args.skip_atlas:
+        stages["atlas"] = "running"
+        atlas = AtlasNativeIngestor(
+            include_case_studies=args.include_case_studies,
+            include_attack=args.include_attack or bool(args.attack_stix),
+            stix_path=args.attack_stix,
+        )
+        parts["atlas"] = atlas.transform(atlas.load_source(args.atlas_yaml_path))
+        stages["atlas"] = "completed"
+        if args.include_attack or args.attack_stix:
+            stages["stix"] = "completed"
+    if not args.skip_owasp:
+        stages["owasp"] = "running"
+        owasp = OWASPLLMIngestor(edition=args.edition, use_llm=args.llm)
+        raw = owasp.load_source(inputs)
+        if args.llm:
+            stages["llm"] = "running"
+        parts["owasp"] = owasp.transform(raw)
+        stages["owasp"] = "completed"
+        if args.llm:
+            stages["llm"] = "completed"
+    return parts
 
-    print("🔌 Connecting to Neo4j...")
 
-    with GraphDatabase.driver(URI, auth=AUTH) as driver:
-        driver.verify_connectivity()
+def main():
+    args = options()
+    if args.rollback or args.report:
+        with connect(read=not args.rollback) as driver:
+            if args.rollback:
+                rollback(driver)
+            print(json.dumps(report(driver), indent=2))
+        return
+    stages = {
+        k: "requested" if v else "skipped"
+        for k, v in {
+            "inputs": True,
+            "atlas": not args.skip_atlas,
+            "owasp": not args.skip_owasp,
+            "stix": args.include_attack or args.attack_stix,
+            "llm": args.llm,
+            "publish": True,
+            "embeddings": args.embeddings,
+        }.items()
+    }
+    print(json.dumps(stages), flush=True)
+    try:
+        stages["inputs"] = "running"
+        parts = build(args, stages)
+        stages["publish"] = "running"
+        with connect() as driver:
+            if args.embeddings:
+                stages["embeddings"] = "running"
+            info = publish(driver, parts, embeddings=args.embeddings)
+            stages["publish"] = "completed"
+            if args.embeddings:
+                print(json.dumps(info["vectors"]))
+                stages["embeddings"] = "completed"
+            print(json.dumps(report(driver), indent=2))
+    except Exception as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        outcome = {"running": "failed", "requested": "blocked"}
+        stages = {k: outcome.get(v, v) for k, v in stages.items()}
+        raise SystemExit(1) from exc
+    finally:
+        print(json.dumps(stages))
 
-        provenance_meta = {
-            "commit": get_git_commit("."),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-
-        # ──────────────────────────────────────────────────────────
-        #  Phase 1: ATLAS structured ingestion
-        # ──────────────────────────────────────────────────────────
-        if not args.skip_atlas:
-            atlas_yaml_path = args.atlas_yaml_path
-            if not os.path.exists(atlas_yaml_path):
-                raise FileNotFoundError(f"Cannot find {atlas_yaml_path}. Is the submodule updated?")
-
-            atlas_provenance = {
-                "commit": get_git_commit("atlas-data"),
-                "timestamp": provenance_meta["timestamp"],
-            }
-
-            ingestor = AtlasNativeIngestor(
-                driver,
-                include_attack=args.include_attack,
-                include_case_studies=args.include_case_studies,
-            )
-
-            print(f"📄 Loading and validating ATLAS YAML from {atlas_yaml_path}...")
-            atlas_export = ingestor.load_source(atlas_yaml_path)
-
-            print("⚙️ Transforming into property graph format...")
-            graph_data = ingestor.transform(atlas_export)
-
-            node_count = len(graph_data['nodes'])
-            edge_count = len(graph_data['edges'])
-            print(f"🚀 Flushing {node_count} nodes and {edge_count} edges to Neo4j...")
-            ingestor.flush_to_graph(graph_data, atlas_provenance)
-            print("✅ ATLAS ingestion complete!")
-        else:
-            print("⏭️  Skipping ATLAS ingestion (--skip-atlas)")
-
-        # ──────────────────────────────────────────────────────────
-        #  Phase 2: OWASP unstructured ingestion
-        # ──────────────────────────────────────────────────────────
-        if not args.skip_owasp:
-            file_paths: dict[str, str] = {}
-
-            if os.path.exists(args.owasp_atlas_mapping):
-                file_paths["atlas_mapping"] = args.owasp_atlas_mapping
-            else:
-                print(f"⚠️  OWASP ATLAS mapping not found: {args.owasp_atlas_mapping}")
-
-            if os.path.exists(args.owasp_attack_mapping):
-                file_paths["attack_mapping"] = args.owasp_attack_mapping
-            else:
-                print(f"⚠️  OWASP ATT&CK mapping not found: {args.owasp_attack_mapping}")
-
-            if not file_paths:
-                print("❌ No OWASP mapping files found — skipping OWASP ingestion.")
-            else:
-                owasp_ingestor = OWASPLLMIngestor(
-                    driver,
-                    use_embeddings=not args.no_embeddings,
-                    use_llm=not args.no_llm,
-                )
-
-                print(f"📄 Loading OWASP mapping files: {list(file_paths.keys())}...")
-                parsed = owasp_ingestor.load_source(file_paths)
-
-                total_vulns = sum(len(v) for v in parsed.values())
-                print(f"⚙️  Transforming {total_vulns} OWASP vulnerabilities (3-pass pipeline)...")
-                owasp_data = owasp_ingestor.transform(parsed)
-
-                node_count = len(owasp_data['nodes'])
-                edge_count = len(owasp_data['edges'])
-                print(f"🚀 Flushing {node_count} nodes and {edge_count} edges to Neo4j...")
-                owasp_ingestor.flush_to_graph(owasp_data, provenance_meta)
-                print("✅ OWASP ingestion complete!")
-        else:
-            print("⏭️  Skipping OWASP ingestion (--skip-owasp)")
-
-        print("🎉 All ingestion phases complete!")
 
 if __name__ == "__main__":
     main()

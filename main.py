@@ -1,8 +1,18 @@
-"""Lightweight local entrypoint for the voy-demo scaffold."""
+"""Look up graph evidence from the command line."""
+
+import argparse
+import json
 
 
-def main() -> None:
-    print("voy-demo scaffold is ready. Use scripts/run_ingest.py and scripts/run_embed.py.")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("query")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    from src.agent.prompts import answer
+    from src.agent.tools import lookup
+
+    print(json.dumps(lookup(args.query), indent=2) if args.json else answer(args.query))
 
 
 if __name__ == "__main__":

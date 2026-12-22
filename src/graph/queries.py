@@ -1,42 +1,50 @@
-"""Named Cypher query templates used by the agent and ingestors."""
+"""Read projections. All IDs are scoped to the live snapshot."""
 
-from typing import LiteralString
-
-
-QUERY_TEMPLATES: dict[str, LiteralString] = {
-    "technique_detail": "MATCH (n:Technique {id: $id}) RETURN n",
-    "mitigations_for_technique": """
-        MATCH (m:Mitigation)-[:MITIGATES]->(t:Technique {id: $id})
-        WHERE $owner = 'ANY' OR m.owner = $owner
-        RETURN m.id AS id, m.name AS name, m.description AS description, m.owner AS owner
-    """,
-    "techniques_by_tactic": """
-        MATCH (t:Technique)-[:ACHIEVES]->(tac:Tactic)
-        WHERE tac.name = $tactic OR tac.id = $tactic
-        RETURN t.id AS id, t.name AS name, t.description AS description
-    """,
-    "case_studies_for_technique": """
-        MATCH (t:Technique {id: $id})-[:DEMONSTRATED_BY]->(cs:CaseStudy)
-        RETURN cs.id AS id, cs.name AS name, cs.description AS description, cs.date AS incident_date
-    """,
-    "hybrid_search": """
-        CALL db.index.vector.queryNodes('technique_embedding', 5, $query_vec)
-        YIELD node AS t, score AS semantic_score
-        MATCH (t)-[:ACHIEVES]->(tac:Tactic)
-        OPTIONAL MATCH (m:Mitigation)-[:MITIGATES]->(t)
-        RETURN t.id AS id, t.name AS name, tac.name AS tactic,
-               collect(DISTINCT m.name) AS mitigations,
-               semantic_score
-        ORDER BY semantic_score DESC
-    """,
-    "owasp_vuln": """
-        MATCH (n:OWASPVuln {id: $id})
-        OPTIONAL MATCH (n)-[:MAPS_TO]->(t:Technique)
-        OPTIONAL MATCH (n)-[:REFERENCES]->(r:ExternalRef)
-        OPTIONAL MATCH (n)-[:HAS_CONTROL]->(c:OWASPControl)
-        RETURN n.id AS id, n.name AS name, n.description AS description,
-               collect(DISTINCT {id: t.id, name: t.name}) AS mapped_techniques,
-               collect(DISTINCT {id: r.id, source: r.source}) AS external_refs,
-               collect(DISTINCT {text: c.text, owner: c.owner, type: c.control_type}) AS controls
-    """,
-}
+NODE = ".id,.label,.name,.description,.date,.edition,.source,.source_url,.locator,.revision,.path"
+DETAIL = f"""MATCH (n:VoyLive) WHERE n.id=$id OR n.alias=$id
+    RETURN n{{{NODE},.text,.owner,.control_type,.annotated_by,.url,.warning,.original_id,
+             .ref_id,.caveat,.snapshot}} AS item"""
+MITIGATIONS = f"""MATCH (:VoyLive:VoyTechnique {{id:$id}})<-[r:MITIGATES]-(m)
+    WHERE $owner='ANY' OR coalesce(m.owner,'UNKNOWN')=$owner
+    RETURN m{{{NODE},owner:coalesce(m.owner,'UNKNOWN'), applicability:r.description,
+              assertion:r.locator}} AS item ORDER BY m.id"""
+CASES = f"""MATCH (:VoyLive:VoyTechnique {{id:$id}})-[r:DEMONSTRATED_BY]->(c)
+    WITH c,r ORDER BY r.position
+    WITH c, collect(r{{.step_id,.description,.position,.tactic,.leads_to}}) AS steps
+    RETURN c{{{NODE},steps:steps}} AS item
+    ORDER BY item.id"""
+TACTICS = f"""MATCH (n:VoyLive:VoyTechnique)-[:ACHIEVES]->(t)
+    WHERE t.id=$id OR toLower(t.name)=toLower($id)
+    RETURN n{{{NODE}}} AS item ORDER BY n.id"""
+CHILDREN = """MATCH (:VoyLive:VoyTechnique {id:$id})<-[:SPECIALIZES]-(n)
+    RETURN n{.id,.name} AS item ORDER BY n.id"""
+CONTROLS = """MATCH (:VoyLive:VoyOWASPVuln {id:$id})-[:HAS_CONTROL]->(n)
+    RETURN n{.id,.text,.owner,.control_type,.annotated_by,.source_url,.locator,.edition} AS item ORDER BY n.id"""
+CLAIMS = """MATCH (risk:VoyLive:VoyOWASPVuln)-[:CITES]->(ref)
+    WHERE $id IS NULL OR risk.id=$id
+    OPTIONAL MATCH (ref)-[p:SUGGESTS]->(t)
+    RETURN {risk:risk.id,risk_name:risk.name,
+        reference:ref{.id,.kind,.ref_id,.original_id,.name,.warning,.url,.source_url,
+                      .revision,.locator,.path,.edition,.caveat},
+        candidate:t{.id,.label,.name,.description,.edition,.source_url,.locator},
+        proposal:p{.id,.method,.score,.evidence,.status,.note}} AS item
+    ORDER BY risk.id,ref.id,t.id"""
+LOOKUP = """MATCH (n:VoyLive:VoyTechnique) WHERE n.id IN $ids
+    OPTIONAL MATCH (n)-[:ACHIEVES]->(t)
+    WITH n,collect(DISTINCT t.name) AS tactics
+    RETURN n{.id,.name,.source_url,.edition,tactics:tactics} AS item"""
+LEXICAL = """CALL db.index.fulltext.queryNodes('voy_text',$phrase,{limit:20})
+    YIELD node,score WHERE node:VoySearch
+    RETURN node.id AS id,score ORDER BY score DESC,id"""
+VECTOR = """CALL db.index.vector.queryNodes('voy_vectors',20,$vector)
+    YIELD node,score WHERE node:VoySearch
+    RETURN node.id AS id,score ORDER BY score DESC,id"""
+READY = """MATCH (s:VoyState {id:'voy'}),(p:VoySnapshot {id:s.active})
+    WHERE p.embedding_model=$model AND p.dimensions=$dim AND p.template=$template
+    RETURN p.id AS id"""
+NEIGHBORS = """MATCH (n:VoyLive)-[r]-(m) WHERE n.id IN $frontier
+    RETURN DISTINCT startNode(r).id AS start,endNode(r).id AS end,
+           r.id AS id,type(r) AS type,r.source AS source,r.edition AS edition,
+           r.source_url AS source_url,r.locator AS locator,coalesce(r.status,'source') AS status,
+           m{.id,.label,.name,.text} AS neighbor
+    ORDER BY id LIMIT 101"""

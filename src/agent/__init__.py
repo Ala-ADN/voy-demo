@@ -1,5 +1,9 @@
-"""ADK agent scaffold for graph-backed question answering."""
+"""Voy read tools and ADK entry point."""
 
-from .agent import agent, root_agent
 
-__all__ = ["agent", "root_agent"]
+def __getattr__(name):
+    if name in ("root_agent", "agent"):
+        from .agent import root_agent
+
+        return root_agent
+    raise AttributeError(name)

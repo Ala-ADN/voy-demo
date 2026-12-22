@@ -1,23 +1,22 @@
-"""ADK agent definition."""
+"""ADK adapter for the same evidence-constrained answers as the CLI."""
 
-from __future__ import annotations
+import asyncio
 
-from google.adk.agents import Agent
+from google.adk.agents import BaseAgent
+from google.adk.events import Event
+from google.genai import types
 
-from . import prompts, tools
+from src.agent.prompts import answer
 
-agent = root_agent = Agent(
-    name="atlas_analyst",
-    model="gemini-3.1-flash-lite",
-    instruction=prompts.SYSTEM_INSTRUCTION,
-    tools=[
-        tools.get_technique_detail,
-        tools.get_mitigations_for_technique,
-        tools.get_techniques_by_tactic,
-        tools.get_case_studies_for_technique,
-        tools.search_techniques,
-        tools.get_owasp_vuln,
-        tools.get_subgraph,
-        tools.get_schema,
-    ],
-)
+
+class Analyst(BaseAgent):
+    async def _run_async_impl(self, ctx):
+        question = " ".join(p.text or "" for p in ctx.user_content.parts)
+        text = await asyncio.to_thread(answer, question)
+        yield Event(
+            author=self.name,
+            content=types.Content(role="model", parts=[types.Part(text=text)]),
+        )
+
+
+agent = root_agent = Analyst(name="atlas_analyst")

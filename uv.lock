@@ -3028,8 +3028,16 @@ dependencies = [
     { name = "atlas-data" },
     { name = "google-adk" },
     { name = "google-genai" },
+    { name = "httpx" },
     { name = "neo4j" },
+    { name = "python-dotenv" },
     { name = "pyyaml" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
 ]
 
 [package.metadata]
@@ -3037,8 +3045,16 @@ requires-dist = [
     { name = "atlas-data", editable = "atlas-data" },
     { name = "google-adk", specifier = ">=1.28,<2.0" },
     { name = "google-genai" },
+    { name = "httpx" },
     { name = "neo4j", specifier = ">=6.2.0" },
+    { name = "python-dotenv" },
     { name = "pyyaml", specifier = ">=6.0.2" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=9.0.3" },
+    { name = "ruff", specifier = ">=0.15.12" },
 ]
 
 [[package]]

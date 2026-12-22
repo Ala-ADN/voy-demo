@@ -1,147 +1,198 @@
-"""Plain Python tools that ADK can expose to the chat runtime."""
+"""Bounded, read-only analyst operations shared by ADK and the CLI."""
 
-from __future__ import annotations
-
+import logging
 import os
+import re
+import time
+from collections import defaultdict
+from functools import cache
 
-import neo4j
+from neo4j import RoutingControl
 
-try:
-    from graph.queries import QUERY_TEMPLATES
-except ModuleNotFoundError:
-    from src.graph.queries import QUERY_TEMPLATES
-
-try:
-    from embed.client import get_embedding
-except ModuleNotFoundError:
-    from src.embed.client import get_embedding
-
-# Single driver instance for the tools
-URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-USER = os.getenv("NEO4J_USER", "neo4j")
-PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
-
-driver = neo4j.GraphDatabase.driver(URI, auth=(USER, PASSWORD))
+from src.config import DIMENSIONS, EMBED_MODEL, TEMPLATE, connect
+from src.embed.client import get_embedding
+from src.graph import queries as q
 
 
-def get_technique_detail(technique_id: str) -> dict[str, object]:
-    """Return full properties of an ATLAS technique by its ID (e.g. AML.T0051)."""
-    query = QUERY_TEMPLATES["technique_detail"]
-    records, _, _ = driver.execute_query(query, id=technique_id)
-    
-    if not records:
-        return {"error": f"Technique {technique_id} not found", "cypher": query}
-        
-    return {"data": dict(records[0]["n"]), "cypher": query}
+@cache
+def reader():
+    return connect(read=True)
 
 
-def get_mitigations_for_technique(technique_id: str, owner: str = "ANY") -> dict[str, object]:
-    """Return all mitigations for a technique, optionally filtered by owner role.
-    owner values: ML_DEVELOPER | APPLICATION_DEVELOPER | OPERATOR | END_USER | POLICY | ANY.
-    """
-    query = QUERY_TEMPLATES["mitigations_for_technique"]
-    records, _, _ = driver.execute_query(query, id=technique_id, owner=owner)
-    
+def rows(query, **params):
+    records, _, _ = reader().execute_query(
+        query, parameters_=params, routing_=RoutingControl.READ
+    )
+    return [dict(r) for r in records]
+
+
+def items(query, **params):
+    return [r["item"] for r in rows(query, **params)]
+
+
+def detail(key):
+    found = items(q.DETAIL, id=key.strip())
+    if len(found) > 1:
+        raise ValueError("Specify the OWASP edition with @edition")
+    return found[0] if found else None
+
+
+def get_technique_detail(technique_id: str):
+    node = detail(technique_id)
+    return node if node and node["label"] == "Technique" else {"status": "not_found"}
+
+
+def get_mitigations_for_technique(technique_id: str, owner: str = "ANY"):
+    return items(q.MITIGATIONS, id=technique_id, owner=owner)
+
+
+def get_case_studies_for_technique(technique_id: str):
+    state = rows(
+        "MATCH (s:VoyState {id:'voy'}),(p:VoySnapshot {id:s.active}) RETURN p.cases AS enabled"
+    )
+    if not state or not state[0]["enabled"]:
+        return {"status": "disabled", "items": []}
+    data = items(q.CASES, id=technique_id)
+    return {"status": "ok" if data else "empty", "items": data}
+
+
+def get_techniques_by_tactic(tactic: str):
+    return items(q.TACTICS, id=tactic)
+
+
+def review_queue():
+    return items(q.CLAIMS, id=None)
+
+
+def get_owasp_vuln(vuln_id: str):
+    risk = detail(vuln_id)
+    if not risk or risk["label"] != "OWASPVuln":
+        return {"status": "not_found"}
+    claims = items(q.CLAIMS, id=risk["id"])
+    accepted = {
+        c["candidate"]["id"]: c["candidate"]
+        for c in claims
+        if c["proposal"] and c["proposal"]["status"] == "accepted"
+    }
+    return dict(
+        risk,
+        claims=claims,
+        controls=items(q.CONTROLS, id=risk["id"]),
+        reviewed=list(accepted.values()),
+    )
+
+
+def search_techniques(query: str, mode=None):
+    """Use exact ID routing first. Combined ranking uses reciprocal rank fusion."""
+    start = time.monotonic()
+    calls = 0
+    mode = mode or os.getenv("VOY_SEARCH", "lexical")
+    if mode not in {"lexical", "vector", "combined"}:
+        raise ValueError("Unknown search mode")
+    query = query.strip()[:250]
+    if re.fullmatch(r"AML\.[\w.]+", query, re.I):
+        hit = get_technique_detail(query.upper())
+        return {
+            "mode": "exact",
+            "items": [hit] if hit.get("id") else [],
+            "provider_calls": 0,
+        }
+    words = re.findall(r"\w+", query)
+    if not words:
+        return {"mode": "lexical", "items": [], "provider_calls": 0}
+    phrase = " OR ".join(f'"{w}"' for w in words)
+    lexical = rows(q.LEXICAL, phrase=phrase)
+    vector = []
+    if mode != "lexical":
+        try:
+            if rows(q.READY, model=EMBED_MODEL, dim=DIMENSIONS, template=TEMPLATE):
+                calls += 1
+                vector = rows(q.VECTOR, vector=get_embedding(query))
+        except Exception as exc:
+            logging.warning(
+                "Vector search unavailable (%s). Using lexical results.",
+                type(exc).__name__,
+            )
+        if not vector:
+            mode = "lexical_fallback"
+    scores = defaultdict(float)
+    for ranking in [vector] if mode == "vector" else [lexical, vector]:
+        for rank, hit in enumerate(ranking, 1):
+            scores[hit["id"]] += 1 / (60 + rank)
+    ids = sorted(scores, key=lambda key: (-scores[key], key))[:5]
+    hits = items(q.LOOKUP, ids=ids) if ids else []
     return {
-        "data": [dict(r) for r in records],
-        "cypher": query,
-        "count": len(records)
+        "mode": mode,
+        "items": sorted(hits, key=lambda n: ids.index(n["id"])),
+        "latency_ms": round((time.monotonic() - start) * 1000),
+        "provider_calls": calls,
     }
 
 
-def get_techniques_by_tactic(tactic: str) -> dict[str, object]:
-    """List all techniques under a tactic (by name or ID)."""
-    query = QUERY_TEMPLATES["techniques_by_tactic"]
-    records, _, _ = driver.execute_query(query, tactic=tactic)
-    
+def get_subgraph(node_id: str, hops: int = 1):
+    root = detail(node_id)
+    if not root:
+        return {"status": "not_found", "nodes": [], "edges": []}
+    nodes = {root["id"]: {k: root.get(k) for k in ("id", "label", "name", "text")}}
+    edges = {}
+    frontier = list(nodes)
+    for _ in range(max(1, min(3, hops))):
+        if not frontier:
+            break
+        batch = rows(q.NEIGHBORS, frontier=frontier)
+        frontier = []
+        for edge in batch:
+            if edge["id"] in edges:
+                continue
+            if len(edges) >= 50:
+                return {
+                    "status": "truncated",
+                    "nodes": list(nodes.values()),
+                    "edges": list(edges.values()),
+                }
+            node = edge.pop("neighbor")
+            if node["id"] not in nodes:
+                nodes[node["id"]] = node
+                frontier.append(node["id"])
+            edges[edge["id"]] = edge
     return {
-        "data": [dict(r) for r in records],
-        "cypher": query,
-        "count": len(records)
+        "status": "ok" if edges else "empty",
+        "nodes": list(nodes.values()),
+        "edges": list(edges.values()),
     }
 
 
-def get_case_studies_for_technique(technique_id: str) -> dict[str, object]:
-    """Return real-world case studies that demonstrate a given ATLAS technique."""
-    query = QUERY_TEMPLATES["case_studies_for_technique"]
-    records, _, _ = driver.execute_query(query, id=technique_id)
-    
-    return {
-        "data": [dict(r) for r in records],
-        "cypher": query,
-        "count": len(records)
-    }
+def get_schema():
+    return rows("""MATCH (a:VoyLive)-[r]->(b)
+        RETURN a.label AS source,type(r) AS relationship,b.label AS target,count(*) AS total""")
 
 
-def search_techniques(query: str) -> dict[str, object]:
-    """Hybrid search: vector ANN on graph-context embeddings combined with fulltext index.
-    Use for natural-language queries where the ATLAS ID is not known.
-    """
-    query_vec = get_embedding(query, task_type="RETRIEVAL_QUERY")
-    cypher_query = QUERY_TEMPLATES["hybrid_search"]
-    
-    records, _, _ = driver.execute_query(cypher_query, query_vec=query_vec)
-    
-    return {
-        "data": [dict(r) for r in records],
-        "cypher": cypher_query,
-        "count": len(records)
-    }
-
-
-def get_owasp_vuln(vuln_id: str) -> dict[str, object]:
-    """Return an OWASP LLM Top 10 vulnerability, mapped techniques, and controls."""
-    query = QUERY_TEMPLATES["owasp_vuln"]
-    records, _, _ = driver.execute_query(query, id=vuln_id)
-    
-    if not records:
-        return {"error": f"OWASP vulnerability {vuln_id} not found", "cypher": query}
-        
-    return {"data": dict(records[0]), "cypher": query}
-
-
-def get_schema() -> dict[str, object]:
-    """Return the Neo4j schema visualization (labels, relationships, and indexes)."""
-    query = "CALL db.schema.visualization()"
-    # Also fetch index/constraint info as the visualization alone is sometimes sparse
-    schema_info, _, _ = driver.execute_query("""
-        // 1. Process Nodes
-        CALL db.schema.nodeTypeProperties() YIELD nodeLabels, propertyName, propertyTypes
-        WITH nodeLabels[0] AS label, propertyName + ": " + propertyTypes[0] AS prop
-        WITH label, apoc.coll.sort(collect(prop)) AS props
-        WITH "(: " + label + " {" + apoc.text.join(props, ", ") + "})" AS nodeDef
-        WITH collect(nodeDef) AS nodeDefs
-
-        // 2. Process Relationships and pass nodeDefs forward
-        CALL db.schema.relTypeProperties() YIELD relType, propertyName, propertyTypes
-        WITH nodeDefs, relType, propertyName + ": " + propertyTypes[0] AS prop
-        WITH nodeDefs, relType, apoc.coll.sort(collect(prop)) AS props
-        WITH nodeDefs, "[:" + relType + " {" + apoc.text.join(props, ", ") + "}]" AS relDef
-        WITH nodeDefs, collect(relDef) AS relDefs
-
-        // 3. Combine safely
-        RETURN nodeDefs + relDefs AS LLM_Schema""")
-    index_info, _, _ = driver.execute_query("SHOW INDEXES")
-    
-    return {
-        "labels": schema_info[0] if schema_info else "",
-        "indexes": [dict(r) for r in index_info],
-        "cypher": query
-    }
-
-
-def get_subgraph(node_id: str, hops: int = 2) -> dict[str, object]:
-    """Return the N-hop neighbourhood of any node for visualisation (max 3 hops)."""
-    safe_hops = min(max(1, hops), 3)
-    # Variable-length relationship bounds [*1..N] cannot be parameterized in Cypher.
-    query = f"MATCH p = (n {{id: $id}})-[*1..{safe_hops}]-() RETURN p LIMIT 50"
-    
-    # execute_query doesn't easily return paths for ADK UI in a generic way,
-    # but we'll return the raw data and let the agent explain it.
-    records, _, _ = driver.execute_query(query, id=node_id)
-    
-    return {
-        "data": f"Subway graph data for {node_id} retrieved.",
-        "cypher": query,
-        "hop_count": safe_hops
-    }
+def lookup(key: str):
+    """Project evidence directly. A search hit never establishes a relationship."""
+    key = key.strip()
+    if re.match(r"^(AML\.|LLM\d)", key, re.I):
+        prefix, sep, edition = key.partition("@")
+        key = prefix.upper() + sep + edition
+    node = detail(key)
+    if not node:
+        if re.match(r"^(AML\.|LLM\d|REF-|CTRL-)", key):
+            return {"status": "not_found"}
+        return dict(status="search", **search_techniques(key))
+    uid = node["id"]
+    if node["label"] == "Technique":
+        return dict(
+            status="ok",
+            node=node,
+            mitigations=get_mitigations_for_technique(uid),
+            cases=get_case_studies_for_technique(uid),
+            children=items(q.CHILDREN, id=uid),
+        )
+    if node["label"] == "OWASPVuln":
+        return dict(
+            status="ok",
+            node=get_owasp_vuln(uid),
+            independent_search=search_techniques(node["name"]),
+        )
+    if node["label"] == "Tactic":
+        return dict(status="ok", node=node, techniques=get_techniques_by_tactic(uid))
+    return dict(status="ok", node=node)
